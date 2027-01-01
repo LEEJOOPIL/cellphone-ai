@@ -27,6 +27,10 @@ class DictationError(RuntimeError):
     """받아쓰기를 시작하지 못했거나 글을 받지 못했다."""
 
 
+class _Busy(DictationError):
+    """Catcher가 앞 구간이나 앞 연결을 아직 정리하는 중이다."""
+
+
 class _Connection:
     def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
         self._reader = reader
@@ -36,14 +40,9 @@ class _Connection:
         self._focus_lost = False
 
     async def begin(self) -> None:
-        deadline = asyncio.get_running_loop().time() + BUSY_TIMEOUT
-        while True:
-            reply = await self._command("begin", "started")
-            if reply["event"] == "started":
-                return
-            if reply["code"] != "busy" or asyncio.get_running_loop().time() > deadline:
-                raise DictationError(reply["message"])
-            await asyncio.sleep(BUSY_INTERVAL)
+        reply = await self._command("begin", "started")
+        if reply["event"] == "error":
+            raise (_Busy if reply["code"] == "busy" else DictationError)(reply["message"])
 
     async def end(self) -> str:
         reply = await self._command("end", "stopped")
@@ -95,6 +94,26 @@ class _Connection:
 
 async def dictate(play: Callable[[], Awaitable[None]], socket_path: Path = SOCKET_PATH) -> str:
     """받아쓰기를 켜고 play()로 소리를 모두 들려준 뒤, 정리된 글을 돌려준다."""
+    if not await _typeless_running():
+        raise DictationError("Typeless가 실행 중이 아닙니다.")
+    deadline = asyncio.get_running_loop().time() + BUSY_TIMEOUT
+    while True:
+        try:
+            return await _dictate_once(play, socket_path)
+        except _Busy:
+            if asyncio.get_running_loop().time() > deadline:
+                raise
+        # 앞 연결이 남아 있으면 Catcher가 이 연결을 끊으므로 새로 연결한다.
+        await asyncio.sleep(BUSY_INTERVAL)
+
+
+async def _typeless_running() -> bool:
+    """꺼져 있으면 단축키를 눌러도 아무 일이 없어 오래 기다리게 되므로 미리 확인한다."""
+    process = await asyncio.create_subprocess_exec("/usr/bin/pgrep", "-xq", "Typeless")
+    return await process.wait() == 0
+
+
+async def _dictate_once(play: Callable[[], Awaitable[None]], socket_path: Path) -> str:
     try:
         # 긴 글도 한 줄로 오므로 줄 길이 제한을 넉넉히 둔다.
         reader, writer = await asyncio.open_unix_connection(str(socket_path), limit=4 * 1024 * 1024)

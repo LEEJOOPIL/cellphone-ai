@@ -15,6 +15,7 @@ def short_waits(monkeypatch):
         monkeypatch.setattr(typeless, name, 0.2)
     monkeypatch.setattr(typeless, "BUSY_INTERVAL", 0.01)
     monkeypatch.setattr(typeless, "SETTLE_TIME", 0.05)
+    monkeypatch.setattr(typeless, "_typeless_running", lambda: asyncio.sleep(0, True))
 
 
 async def no_sound():
@@ -94,6 +95,25 @@ def test_waits_while_the_previous_segment_is_cleaned_up():
             normal(command, send)
 
     assert run(handler) == ("안녕하세요.", ["begin", "begin", "begin", "end", "close"])
+
+
+def test_reconnects_when_the_previous_connection_is_still_open():
+    """Catcher는 앞 연결이 남아 있으면 id 없는 busy를 보내고 바로 끊는다."""
+    replies = iter(["busy"])
+
+    def handler(command, send):
+        if command == "begin" and next(replies, None):
+            send("error", id=None, code="busy", message="다른 클라이언트")
+            return "hang up"
+        return normal(command, send)
+
+    assert run(handler) == ("안녕하세요.", ["begin", "begin", "end", "close"])
+
+
+def test_typeless_that_is_not_running_is_reported_at_once(monkeypatch):
+    monkeypatch.setattr(typeless, "_typeless_running", lambda: asyncio.sleep(0, False))
+    with pytest.raises(DictationError, match="Typeless가 실행 중이"):
+        asyncio.run(dictate(no_sound))
 
 
 def test_gives_up_when_always_busy():
