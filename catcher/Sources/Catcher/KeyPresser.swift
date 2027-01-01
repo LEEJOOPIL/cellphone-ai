@@ -9,19 +9,19 @@ struct KeyPresser {
     /// 권한 요청 창을 띄우지 않고 현재 상태만 확인한다.
     var accessibility: Bool { dryRun || AXIsProcessTrusted() }
 
-    func press() -> Event? {
+    func press() -> PressFailure? {
         if dryRun {
             FileHandle.standardError.write(Data("[dry-run] 단축키 누름\n".utf8))
             return nil
         }
         guard accessibility else {
-            return .error(.accessibilityMissing, "손쉬운 사용 권한이 없어 단축키를 누르지 못했습니다.")
+            return PressFailure(.accessibilityMissing, "손쉬운 사용 권한이 없어 단축키를 누르지 못했습니다.")
         }
         let source = CGEventSource(stateID: .hidSystemState)
         guard let down = CGEvent(keyboardEventSource: source, virtualKey: shortcut.keyCode, keyDown: true),
             let up = CGEvent(keyboardEventSource: source, virtualKey: shortcut.keyCode, keyDown: false)
         else {
-            return .error(.shortcutFailed, "단축키 입력을 만들지 못했습니다.")
+            return PressFailure(.shortcutFailed, "단축키 입력을 만들지 못했습니다.")
         }
         for event in [down, up] {
             event.flags = flags

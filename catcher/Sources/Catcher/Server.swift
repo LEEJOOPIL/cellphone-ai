@@ -74,12 +74,14 @@ final class Server {
     }
 
     private func write(_ event: Event, to descriptor: Int32) {
+        // 조금씩만 읽는 상대 때문에 앱이 오래 멈추지 않도록 이벤트 하나에 쓰는 전체 시간을 제한한다.
+        let deadline = ContinuousClock.now + .seconds(1)
         var rest = event.line()[...]
         while !rest.isEmpty {
             let count = rest.withUnsafeBytes { Darwin.write(descriptor, $0.baseAddress, $0.count) }
-            if count > 0 {
+            if count > 0 && (count == rest.count || .now < deadline) {
                 rest = rest.dropFirst(count)
-            } else if errno != EINTR {
+            } else if count >= 0 || errno != EINTR {
                 // 연결을 끊으면 read()가 이를 감지해 구간을 정리한다.
                 shutdown(descriptor, SHUT_RDWR)
                 return

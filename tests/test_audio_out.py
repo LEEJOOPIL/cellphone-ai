@@ -188,6 +188,34 @@ def test_abort_drops_the_buffer_and_closes(fake_sd):
     out.abort()
 
 
+def test_abort_while_opening_closes_the_stream(fake_sd, monkeypatch):
+    out = AudioOut()
+    open_stream = fake_sd.RawOutputStream
+
+    def open_and_abort(**options):
+        stream = open_stream(**options)
+        out.abort()
+        return stream
+
+    monkeypatch.setattr(fake_sd, "RawOutputStream", open_and_abort)
+    with pytest.raises(AudioOutError, match="취소"):
+        out.start()
+    assert fake_sd.streams[-1].closed
+
+
+def test_close_does_not_block_the_callback(fake_sd):
+    """실제 장치의 close()는 실행 중인 콜백을 기다리므로, 잠금을 쥔 채 닫으면 멈춘다."""
+    out, stream = started(fake_sd)
+
+    def close():
+        stream.pull(1)
+        stream.closed = True
+
+    stream.close = close
+    out.abort()
+    assert stream.closed
+
+
 def test_abort_releases_a_waiting_finish(fake_sd):
     out, _ = started(fake_sd)
     out.write(pcm(1, 2))

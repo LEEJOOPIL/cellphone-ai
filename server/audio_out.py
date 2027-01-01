@@ -84,7 +84,7 @@ class AudioOut:
                 raise RuntimeError("start()는 한 번만 부를 수 있습니다.")
             self._state = "running"
         try:
-            self._stream = sd.RawOutputStream(
+            stream = sd.RawOutputStream(
                 device=find_output_device(self._device_name),
                 samplerate=self._sample_rate,
                 channels=OUTPUT_CHANNELS,
@@ -92,7 +92,15 @@ class AudioOut:
                 callback=self._callback,
                 finished_callback=self._ended.set,
             )
-            self._stream.start()
+            with self._lock:
+                # 여는 동안 abort()가 불렸으면 여기서 닫아야 한다.
+                aborted = self._state != "running"
+                if not aborted:
+                    self._stream = stream
+            if aborted:
+                stream.close()
+                raise AudioOutError("재생을 시작하는 동안 취소됐습니다.")
+            stream.start()
         except BaseException:
             self.abort()
             raise

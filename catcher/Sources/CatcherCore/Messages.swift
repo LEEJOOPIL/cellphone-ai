@@ -64,6 +64,7 @@ public struct Event: Encodable, Equatable, Sendable {
     }
     public static func started(_ id: String) -> Event { Event(event: "started", id: id) }
     public static func stopped(_ id: String) -> Event { Event(event: "stopped", id: id) }
+    public static func idle(_ id: String) -> Event { Event(event: "idle", id: id) }
     public static func text(_ id: String, _ text: String) -> Event { Event(event: "text", id: id, text: text) }
     public static func focusLost(_ id: String) -> Event { Event(event: "focus_lost", id: id) }
     public static func error(_ code: ErrorCode, _ message: String, id: String? = nil) -> Event {

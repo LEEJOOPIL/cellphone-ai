@@ -2,6 +2,9 @@ import AppKit
 import CatcherCore
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    /// 취소한 뒤 글이 이만큼 들어오지 않으면 더 올 글이 없다고 본다(초).
+    private static let quietTime = 5.0
+
     private let server: Server
     private let keys: KeyPresser
     private let window = CatcherWindow()
@@ -9,6 +12,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var machine = SegmentMachine()
     private var signals: [DispatchSourceSignal] = []
     private var activity: NSObjectProtocol?
+    private var quietTimer: Timer?
 
     init(server: Server, keys: KeyPresser) {
         self.server = server
@@ -22,7 +26,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         window.onText = { [unowned self] in perform(machine.textChanged($0)) }
         window.onFocusLost = { [unowned self] in perform(machine.focusLost()) }
         server.onOutput = { [unowned self] in receive($0) }
-        server.onDisconnect = { [unowned self] in perform(machine.disconnected()) }
+        server.onDisconnect = { [unowned self] in perform(machine.disconnected(press: keys.press)) }
         server.start()
         quitOnSignals()
         updateStatus()
@@ -30,7 +34,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         // 받아쓰기 중이었다면 단축키를 눌러 멈춘다.
-        perform(machine.disconnected())
+        perform(machine.disconnected(press: keys.press))
         server.stop()
     }
 
@@ -45,9 +49,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 server.send(.pong(accessibility: keys.accessibility, version: version))
                 updateStatus()
             case .begin(let id): perform(machine.begin(id: id, accessibility: keys.accessibility))
-            case .end(let id): perform(machine.end(id: id))
+            case .end(let id): perform(machine.end(id: id, press: keys.press))
             case .close(let id): perform(machine.close(id: id))
-            case .cancel(let id): perform(machine.cancel(id: id))
+            case .cancel(let id): perform(machine.cancel(id: id, press: keys.press))
             }
         } catch {
             server.send(.error(.badRequest, error.message, id: error.id))
@@ -59,14 +63,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             switch action {
             case .clearText: window.clear()
             case .focusWindow:
-                window.focus { [unowned self] in perform(machine.focusResult($0)) }
+                window.focus { [unowned self] in perform(machine.focusResult($0, press: keys.press)) }
             case .restoreFocus: window.restoreFocus()
-            case .pressShortcut:
-                if let error = keys.press() { server.send(error) }
+            case .startQuietTimer: startQuietTimer()
             case .send(let event): server.send(event)
             }
         }
         updateStatus()
+    }
+
+    private func startQuietTimer() {
+        quietTimer?.invalidate()
+        quietTimer = .scheduledTimer(withTimeInterval: Self.quietTime, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.perform(self.machine.quietTimerFired(press: self.keys.press))
+            }
+        }
     }
 
     private func updateStatus() {
@@ -77,12 +90,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             case .dictating: "받아쓰는 중"
             case .stopped: "정리된 글을 기다리는 중"
             case .cancelled: "취소됨 (들어오는 글은 버립니다)"
+            case .unstopped: "받아쓰기를 멈추지 못했습니다. 다시 시도하는 중"
             }
         window.setStatus(keys.dryRun ? "\(text) · 연습 모드" : text)
     }
 
     private func quitOnSignals() {
-        for number in [SIGTERM, SIGINT] {
+        for number in [SIGTERM, SIGINT, SIGHUP] {
             signal(number, SIG_IGN)
             let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
             source.setEventHandler { MainActor.assumeIsolated { NSApp.terminate(nil) } }
