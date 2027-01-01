@@ -78,7 +78,8 @@ final class Server {
         let deadline = ContinuousClock.now + .seconds(1)
         var rest = event.line()[...]
         while !rest.isEmpty {
-            let count = rest.withUnsafeBytes { Darwin.write(descriptor, $0.baseAddress, $0.count) }
+            // 한 번에 다 쓰면 상대가 조금 읽을 때마다 SO_SNDTIMEO가 다시 시작되므로 나눠 쓴다.
+            let count = rest.withUnsafeBytes { Darwin.write(descriptor, $0.baseAddress, min($0.count, 4096)) }
             if count > 0 && (count == rest.count || .now < deadline) {
                 rest = rest.dropFirst(count)
             } else if count >= 0 || errno != EINTR {
