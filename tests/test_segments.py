@@ -1,5 +1,7 @@
 import asyncio
+import threading
 
+import numpy as np
 import pytest
 
 from server import segments as module
@@ -12,6 +14,7 @@ from server.typeless import DictationError
 def short_waits(monkeypatch):
     monkeypatch.setattr(module, "LATE_AUDIO_TIME", 0.03)
     monkeypatch.setattr(module, "POLL_INTERVAL", 0.001)
+    monkeypatch.setattr(module, "KEEP_TIME", 0.05)
 
 
 class Output:
@@ -32,6 +35,8 @@ class Output:
         self.finished = True
 
     def abort(self):
+        # 2초까지 걸릴 수 있으므로 이벤트 루프에서 부르면 안 된다.
+        assert threading.current_thread() is not threading.main_thread()
         self.closed = True
 
 
@@ -98,7 +103,9 @@ def test_three_segments_come_out_in_order(tmp_path):
         assert [segment.text for segment in made] == ["one", "two", "three"]
         done = [change[0] for change in rig.changes if change[1] is State.DONE]
         assert done == [segment.id for segment in made]
+        await asyncio.sleep(module.KEEP_TIME * 2)
         assert rig.files() == []
+        assert not any(segment.can_retry for segment in made)
 
     scenario(tmp_path, steps)
 
@@ -164,10 +171,12 @@ def test_failed_segment_keeps_its_recording_for_a_retry(tmp_path):
         rig.segments.finish()
         await until(following, State.DONE)
         assert (failed.state, failed.error) == (State.FAILED, "글이 오지 않음")
+        await asyncio.sleep(module.KEEP_TIME * 2)
         assert rig.files() == [failed.path]
         rig.segments.retry(failed.id)
         await until(failed, State.DONE)
         assert (failed.text, failed.error) == ("hello", "")
+        await asyncio.sleep(module.KEEP_TIME * 2)
         assert rig.files() == []
 
     scenario(tmp_path, steps)
@@ -250,12 +259,12 @@ def test_old_delayed_close_does_not_cut_a_new_segment(tmp_path):
         rig.segments.start()
         rig.segments.finish()
         segment = rig.segments.start()
-        rig.segments.feed(b"a")
+        rig.segments.feed(b"aa")
         await asyncio.sleep(module.LATE_AUDIO_TIME * 2)
-        rig.segments.feed(b"b")
+        rig.segments.feed(b"bb")
         rig.segments.finish()
         await until(segment, State.DONE)
-        assert segment.text == "ab"
+        assert segment.text == "aabb"
 
     scenario(tmp_path, steps)
 
@@ -305,10 +314,52 @@ def test_cancel_discards_a_failed_recording(tmp_path):
     async def steps(rig):
         rig.failures = 2
         segment = rig.segments.start()
+        rig.segments.feed(b"hello")
         rig.segments.finish()
         await until(segment, State.FAILED)
         rig.segments.cancel(segment.id)
         assert rig.files() == []
+
+    scenario(tmp_path, steps)
+
+
+def test_silent_segment_fails_at_once(tmp_path):
+    async def steps(rig):
+        rig.hold = asyncio.Event()
+        silent = rig.segments.start()
+        rig.segments.feed(np.full(1000, module.SILENCE_PEAK - 1, "<i2").tobytes())
+        rig.segments.finish()
+        await until(silent, State.FAILED)
+        assert "들리지" in silent.error and not silent.can_retry
+        assert rig.files() == []
+        rig.hold.set()
+        loud = rig.segments.start()
+        rig.segments.feed(np.array([0, -32768], "<i2").tobytes())
+        assert loud.peak == 32768
+        rig.segments.cancel(loud.id)
+        following = rig.segments.start()
+        rig.segments.feed(b"ok")
+        rig.segments.finish()
+        await until(following, State.DONE)
+        assert following.text == "ok"
+
+    scenario(tmp_path, steps)
+
+
+def test_wrong_text_can_be_converted_again_or_deleted(tmp_path, monkeypatch):
+    monkeypatch.setattr(module, "KEEP_TIME", 60)
+
+    async def steps(rig):
+        segment = rig.segments.start()
+        rig.segments.feed(b"hello")
+        rig.segments.finish()
+        await until(segment, State.DONE)
+        segment.text = "k"
+        rig.segments.retry(segment.id)
+        await until(segment, State.DONE)
+        assert segment.text == "hello"
+        rig.segments.cancel(segment.id)
+        assert (rig.files(), rig.segments.all(), segment.text) == ([], [], "")
 
     scenario(tmp_path, steps)
 
@@ -319,13 +370,15 @@ def test_requests_in_the_wrong_state_are_refused(tmp_path):
         segment = rig.segments.start()
         with pytest.raises(SegmentError, match="이미 말하는 중"):
             rig.segments.start()
-        with pytest.raises(SegmentError, match="실패한"):
+        with pytest.raises(SegmentError, match="녹음이 없습니다"):
             rig.segments.retry(segment.id)
+        rig.segments.feed(b"hello")
         rig.segments.finish()
         rig.segments.finish()
         await until(segment, State.DONE)
-        with pytest.raises(SegmentError, match="이미 끝난"):
-            rig.segments.cancel(segment.id)
+        await asyncio.sleep(module.KEEP_TIME * 2)
+        with pytest.raises(SegmentError, match="녹음이 없습니다"):
+            rig.segments.retry(segment.id)
         with pytest.raises(SegmentError, match="없는"):
             rig.segments.cancel("x")
 

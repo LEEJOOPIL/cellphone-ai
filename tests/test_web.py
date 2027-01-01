@@ -1,0 +1,198 @@
+import asyncio
+import json
+import os
+
+import numpy as np
+import pytest
+from aiohttp import WSServerHandshakeError
+from aiohttp.test_utils import TestClient, TestServer
+
+from server import segments as module
+from server.main import load_env
+from server.segments import Segments
+from server.web import USER_HEADER, Web
+
+PUBLIC = "mac.example.ts.test:8443"
+USER = "me@example.test"
+SOUND = np.full(100, 9000, "<i2").tobytes()
+
+
+class Output:
+    def __init__(self, **options):
+        pass
+
+    def start(self):
+        pass
+
+    def write(self, pcm):
+        pass
+
+    finish = abort = start
+
+
+@pytest.fixture(autouse=True)
+def short_waits(monkeypatch):
+    monkeypatch.setattr(module, "LATE_AUDIO_TIME", 0.01)
+
+
+def scenario(tmp_path, steps, **options):
+    async def dictate(play):
+        await play()
+        return "<b>안녕</b>"
+
+    async def main():
+        segments = Segments(
+            tmp_path / "segments", lambda segment: page.broadcast(segment), dictate=dictate, open_output=Output
+        )
+        page = Web(segments, set(), PUBLIC, options.get("user", USER))
+        server = TestServer(page.app)
+        async with TestClient(server) as client:
+            page._local_hosts.add(f"127.0.0.1:{server.port}")
+            worker = asyncio.create_task(segments.run())
+            try:
+                async with asyncio.timeout(5):
+                    await steps(client, page, segments)
+            finally:
+                worker.cancel()
+
+    asyncio.run(main())
+
+
+def connect(client, host=None, **headers):
+    host = host or f"127.0.0.1:{client.port}"
+    return client.ws_connect("/ws", headers={"Host": host, "Origin": f"http://{host}", **headers})
+
+
+async def state_until(socket, check):
+    while True:
+        message = await socket.receive_json()
+        if message["type"] == "state" and check(message):
+            return message
+
+
+def test_buttons_turn_a_call_into_text(tmp_path):
+    async def steps(client, page, segments):
+        page.set_calling(True)
+        async with connect(client) as socket, connect(client) as other:
+            assert (await socket.receive_json()) == {"type": "state", "calling": True, "segments": []}
+            await socket.send_json({"cmd": "start"})
+            live = await state_until(socket, lambda state: state["segments"])
+            assert live["segments"][0]["state"] == "recording"
+            segments.feed(SOUND)
+            await socket.send_json({"cmd": "finish"})
+            for screen in (socket, other):
+                done = await state_until(screen, lambda s: s["segments"] and s["segments"][0]["state"] == "done")
+                assert done["segments"][0]["text"] == "<b>안녕</b>"
+                assert done["segments"][0]["canRetry"]
+            await socket.send_json({"cmd": "cancel", "id": done["segments"][0]["id"]})
+            await state_until(socket, lambda state: state["segments"] == [])
+
+    scenario(tmp_path, steps)
+
+
+def test_start_needs_a_call_and_hanging_up_finishes(tmp_path):
+    async def steps(client, page, segments):
+        async with connect(client) as socket:
+            await socket.receive_json()
+            await socket.send_json({"cmd": "start"})
+            assert "통화가 연결되지" in (await socket.receive_json())["message"]
+            page.set_calling(True)
+            await socket.send_json({"cmd": "start"})
+            await state_until(socket, lambda state: state["segments"])
+            segments.feed(SOUND)
+            page.set_calling(False)
+            done = await state_until(socket, lambda state: state["segments"][0]["state"] == "done")
+            assert done["calling"] is False
+
+    scenario(tmp_path, steps)
+
+
+def test_reconnecting_shows_the_current_state(tmp_path):
+    async def steps(client, page, segments):
+        page.set_calling(True)
+        async with connect(client) as socket:
+            await socket.send_json({"cmd": "start"})
+            await state_until(socket, lambda state: state["segments"])
+        segments.feed(SOUND)
+        async with connect(client) as socket:
+            assert (await socket.receive_json())["segments"][0]["state"] == "recording"
+
+    scenario(tmp_path, steps)
+
+
+@pytest.mark.parametrize(
+    "data", ["", "nope", "[]", "1", "null", '{"cmd":"x"}', '{"cmd":"cancel"}', '{"cmd":"retry","id":1}', '{"cmd":"retry","id":"x"}']
+)
+def test_bad_commands_are_answered_and_change_nothing(tmp_path, data):
+    async def steps(client, page, segments):
+        async with connect(client) as socket:
+            await socket.receive_json()
+            await socket.send_str(data)
+            assert (await socket.receive_json())["type"] == "error"
+            await socket.send_json({"cmd": "finish"})
+        assert segments.all() == []
+
+    scenario(tmp_path, steps)
+
+
+@pytest.mark.parametrize(
+    ("headers", "status"),
+    [
+        ({"Host": PUBLIC, USER_HEADER: USER}, 200),
+        ({"Host": PUBLIC}, 403),
+        ({"Host": PUBLIC, USER_HEADER: "other@example.test"}, 403),
+        ({"Host": "evil.example", USER_HEADER: USER}, 403),
+        ({}, 200),
+    ],
+)
+def test_only_my_address_and_account_get_in(tmp_path, headers, status):
+    async def steps(client, page, segments):
+        for path in ("/", "/app.js"):
+            assert (await client.get(path, headers=headers)).status == status
+
+    scenario(tmp_path, steps)
+
+
+def test_public_address_is_closed_without_an_account_setting(tmp_path):
+    async def steps(client, page, segments):
+        for headers in ({}, {USER_HEADER: ""}):
+            assert (await client.get("/", headers={"Host": PUBLIC, **headers})).status == 403
+
+    scenario(tmp_path, steps, user="")
+
+
+def test_other_sites_cannot_open_the_socket(tmp_path):
+    async def steps(client, page, segments):
+        host = f"127.0.0.1:{client.port}"
+        for origin in ("http://evil.example", f"http://{host}.evil.example", "null", ""):
+            with pytest.raises(WSServerHandshakeError) as refused:
+                await connect(client, Origin=origin)
+            assert refused.value.status == 403
+        with pytest.raises(WSServerHandshakeError):
+            await connect(client, host=PUBLIC)
+        async with connect(client, host=PUBLIC, **{USER_HEADER: USER}) as socket:
+            assert (await socket.receive_json())["type"] == "state"
+
+    scenario(tmp_path, steps)
+
+
+def test_pages_are_served_with_security_headers_only_from_the_web_folder(tmp_path):
+    async def steps(client, page, segments):
+        response = await client.get("/")
+        assert "말로 쓰기" in await response.text()
+        assert "default-src 'self'" in response.headers["Content-Security-Policy"]
+        for path in ("/../server/web.py", "/%2e%2e/.env", "/..%2f.env", "/.env"):
+            assert (await client.get(path)).status in (403, 404)
+        manifest = await client.get("/manifest.webmanifest")
+        assert json.loads(await manifest.text())["start_url"] == "/"
+
+    scenario(tmp_path, steps)
+
+
+def test_env_file_does_not_override_the_environment(tmp_path, monkeypatch):
+    monkeypatch.setenv("CELLPHONE_A", "keep")
+    monkeypatch.delenv("CELLPHONE_B", raising=False)
+    (tmp_path / ".env").write_text("# 설명=무시\nCELLPHONE_A=x\nCELLPHONE_B = a=b \n\n")
+    load_env(tmp_path / ".env")
+    load_env(tmp_path / "missing")
+    assert (os.environ["CELLPHONE_A"], os.environ.pop("CELLPHONE_B")) == ("keep", "a=b")

@@ -110,6 +110,36 @@ def test_reconnects_when_the_previous_connection_is_still_open():
     assert run(handler) == ("안녕하세요.", ["begin", "begin", "end", "close"])
 
 
+def test_connection_lost_before_begin_is_retried(monkeypatch):
+    original = typeless._Connection.begin
+    failures = iter([BrokenPipeError()])
+
+    async def begin(self):
+        if error := next(failures, None):
+            raise error
+        await original(self)
+
+    monkeypatch.setattr(typeless._Connection, "begin", begin)
+
+    async def main():
+        with tempfile.TemporaryDirectory(dir="/tmp") as folder:
+            async def serve(reader, writer):
+                while line := await reader.readline():
+                    command = json.loads(line)
+
+                    def send(event, **values):
+                        writer.write(json.dumps({"event": event, "id": command["id"], **values}).encode() + b"\n")
+
+                    normal(command["cmd"], send)
+                writer.close()
+
+            path = Path(folder) / "s"
+            async with await asyncio.start_unix_server(serve, path):
+                return await dictate(no_sound, path)
+
+    assert asyncio.run(main()) == "안녕하세요."
+
+
 def test_typeless_that_is_not_running_is_reported_at_once(monkeypatch):
     monkeypatch.setattr(typeless, "_typeless_running", lambda: asyncio.sleep(0, False))
     with pytest.raises(DictationError, match="Typeless가 실행 중이"):

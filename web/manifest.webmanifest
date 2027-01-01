@@ -1,0 +1,10 @@
+{
+  "name": "말로 쓰기",
+  "short_name": "말로 쓰기",
+  "lang": "ko",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f6f5f2",
+  "theme_color": "#1d5c4a",
+  "icons": [{ "src": "/icon.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable" }]
+}

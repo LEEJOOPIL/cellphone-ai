@@ -3,11 +3,14 @@
 import asyncio
 import logging
 import os
+import time
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
+
+import numpy as np
 
 from server import typeless
 from server.audio_out import SAMPLE_BYTES, SAMPLE_RATE, AudioOut, AudioOutError
@@ -19,6 +22,10 @@ LATE_AUDIO_TIME = 0.5
 LEAD_SILENCE = 0.5
 POLL_INTERVAL = 0.02
 ATTEMPTS = 2
+# 글이 잘못 나왔을 때 다시 바꿀 수 있도록 녹음을 더 보관하는 시간(초)
+KEEP_TIME = 600
+# 가장 큰 소리가 이보다 작으면 말하지 않은 것으로 본다(16비트 기준 약 -44dB).
+SILENCE_PEAK = 200
 
 log = logging.getLogger(__name__)
 
@@ -42,8 +49,15 @@ class Segment:
     state: State = State.RECORDING
     text: str = ""
     error: str = ""
+    started_at: float = field(default_factory=time.time)
+    # 지금까지 들어온 가장 큰 소리
+    peak: int = 0
     # 더 들어올 소리가 없음
     complete: asyncio.Event = field(default_factory=asyncio.Event)
+
+    @property
+    def can_retry(self) -> bool:
+        return self.state in (State.DONE, State.FAILED) and self.path.exists()
 
 
 Dictate = Callable[[Callable[[], Awaitable[None]]], Awaitable[str]]
@@ -79,7 +93,7 @@ class Segments:
         """새 구간을 시작한다. Typeless가 쉬고 있으면 말하는 동안 바로 들려준다."""
         if self._current and self._current.state is State.RECORDING:
             raise SegmentError("이미 말하는 중입니다.")
-        self._close_current()
+        self._complete_current()
         self._folder.mkdir(mode=0o700, parents=True, exist_ok=True)
         segment_id = uuid.uuid4().hex
         segment = Segment(segment_id, self._folder / f"{segment_id}.pcm")
@@ -96,41 +110,51 @@ class Segments:
         """통화 소리를 넣는다. 말하는 중이 아니면 버린다."""
         if self._file:
             self._file.write(pcm)
+            samples = np.frombuffer(pcm, dtype="<i2", count=len(pcm) // SAMPLE_BYTES)
+            if samples.size:
+                # -32768의 절댓값은 int16에 담기지 않는다.
+                self._current.peak = max(self._current.peak, int(samples.max()), -int(samples.min()))
 
     def finish(self) -> None:
         """말하기를 끝낸다. 통화가 끊겼을 때도 부르며, 말하는 중이 아니면 아무 일도 하지 않는다."""
         segment = self._current
         if segment is None or segment.state is not State.RECORDING:
             return
-        self._closing = asyncio.get_running_loop().call_later(LATE_AUDIO_TIME, self._close_current)
+        self._closing = asyncio.get_running_loop().call_later(LATE_AUDIO_TIME, self._complete_current)
         self._set(segment, State.PROCESSING)
 
     def cancel(self, segment_id: str) -> None:
-        """구간을 버리고 녹음을 지운다."""
+        """구간을 버리고 녹음과 글을 지운다."""
         segment = self._get(segment_id)
-        if segment.state in (State.DONE, State.CANCELLED):
-            raise SegmentError("이미 끝난 구간입니다.")
         if segment is self._current:
             self._close_current()
-        if self._working and self._working[0] is segment:
-            self._working[1].cancel()
-        segment.path.unlink(missing_ok=True)
+        self._stop(segment)
+        del self._segments[segment.id]
+        segment.text = ""
         self._set(segment, State.CANCELLED)
 
     def retry(self, segment_id: str) -> None:
-        """실패한 구간을 저장해 둔 녹음으로 다시 시도한다."""
+        """끝난 구간을 보관해 둔 녹음으로 다시 글로 바꾼다."""
         segment = self._get(segment_id)
-        if segment.state is not State.FAILED:
-            raise SegmentError("실패한 구간만 다시 시도할 수 있습니다.")
+        if not segment.can_retry:
+            raise SegmentError("다시 시도할 수 있는 녹음이 없습니다.")
         segment.error = ""
         self._queue.put_nowait(segment)
         self._set(segment, State.PROCESSING)
 
     async def run(self) -> None:
-        """구간을 하나씩 글로 바꾼다. 취소될 때까지 끝나지 않는다."""
+        """구간을 하나씩 글로 바꾼다. 취소될 때까지 끝나지 않으며, 끝날 때 글이 나온 녹음을 지운다."""
+        try:
+            await self._work()
+        finally:
+            for segment in self.all():
+                if segment.state is State.DONE:
+                    segment.path.unlink(missing_ok=True)
+
+    async def _work(self) -> None:
         while True:
             segment = await self._queue.get()
-            if segment.state is State.CANCELLED:
+            if segment.state not in (State.RECORDING, State.PROCESSING):
                 continue
             task = asyncio.create_task(self._process(segment))
             self._working = (segment, task)
@@ -150,14 +174,14 @@ class Segments:
             except Exception as error:
                 # 무엇이 잘못됐든 이 구간만 실패로 두고 다음 구간을 계속 처리한다.
                 failure = str(error)
-                if not isinstance(error, (typeless.DictationError, AudioOutError)):
+                if not isinstance(error, (typeless.DictationError, AudioOutError, TimeoutError)):
                     log.exception("받아쓰기 중 예상하지 못한 오류")
                     failure = "예상하지 못한 오류가 났습니다."
                 # 말하는 도중에 실패했으면 끝까지 녹음한 뒤 처음부터 다시 들려준다.
                 await segment.complete.wait()
             else:
                 segment.text = text
-                segment.path.unlink(missing_ok=True)
+                asyncio.get_running_loop().call_later(KEEP_TIME, self._expire, segment)
                 self._set(segment, State.DONE)
                 return
         segment.error = failure
@@ -182,6 +206,27 @@ class Segments:
         finally:
             # 장치가 죽었으면 2초까지 걸리므로 이벤트 루프 밖에서 닫는다.
             await asyncio.to_thread(output.abort)
+
+    def _expire(self, segment: Segment) -> None:
+        # 그사이 다시 시도하는 중이면 끝난 뒤의 타이머가 지운다.
+        if segment.state is State.DONE and segment.path.exists():
+            segment.path.unlink()
+            self._on_change(segment)
+
+    def _stop(self, segment: Segment) -> None:
+        """처리 중이면 멈추고 녹음을 지운다."""
+        if self._working and self._working[0] is segment:
+            self._working[1].cancel()
+        segment.path.unlink(missing_ok=True)
+
+    def _complete_current(self) -> None:
+        """녹음을 마친다. 아무 말도 없었으면 글을 기다리지 않고 바로 실패로 끝낸다."""
+        segment = self._current
+        self._close_current()
+        if segment and segment.peak < SILENCE_PEAK:
+            self._stop(segment)
+            segment.error = "소리가 들리지 않았습니다."
+            self._set(segment, State.FAILED)
 
     def _close_current(self) -> None:
         if self._closing:

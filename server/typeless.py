@@ -123,7 +123,11 @@ async def _dictate_once(play: Callable[[], Awaitable[None]], socket_path: Path) 
         raise DictationError("Catcher가 실행 중이 아닙니다.") from error
     try:
         connection = _Connection(reader, writer)
-        await connection.begin()
+        try:
+            await connection.begin()
+        except ConnectionError as error:
+            # Catcher가 앞 연결 때문에 거절하고 먼저 끊으면 begin을 보내다가 실패할 수 있다.
+            raise _Busy("Catcher와 연결하지 못했습니다.") from error
         await play()
         return await connection.end()
     except (ConnectionError, ValueError) as error:
