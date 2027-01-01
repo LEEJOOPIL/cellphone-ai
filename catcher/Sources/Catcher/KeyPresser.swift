@@ -9,6 +9,13 @@ struct KeyPresser {
     /// 권한 요청 창을 띄우지 않고 현재 상태만 확인한다.
     var accessibility: Bool { dryRun || AXIsProcessTrusted() }
 
+    /// 권한이 없으면 macOS의 요청 창을 띄운다. 이때 앱이 손쉬운 사용 목록에 추가된다.
+    func requestAccessibility() {
+        guard !dryRun else { return }
+        // kAXTrustedCheckOptionPrompt의 값. 전역 변수라 Swift 6에서 바로 쓸 수 없다.
+        _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
+    }
+
     func press() -> PressFailure? {
         if dryRun {
             FileHandle.standardError.write(Data("[dry-run] 단축키 누름\n".utf8))

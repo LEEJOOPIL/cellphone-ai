@@ -29,6 +29,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         server.onDisconnect = { [unowned self] in perform(machine.disconnected(press: keys.press)) }
         server.start()
         quitOnSignals()
+        keys.requestAccessibility()
         updateStatus()
     }
 
