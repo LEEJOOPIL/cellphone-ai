@@ -7,6 +7,7 @@ import argparse
 import asyncio
 import logging
 import os
+import signal
 from pathlib import Path
 
 from aiohttp import web
@@ -43,6 +44,9 @@ async def play_demo(path: str, feed) -> None:
 
 
 async def serve(port: int, demo: str | None) -> None:
+    # 종료 신호를 받아도 녹음을 지우고 받아쓰기를 멈추도록 취소로 바꾼다.
+    for number in (signal.SIGINT, signal.SIGTERM):
+        asyncio.get_running_loop().add_signal_handler(number, asyncio.current_task().cancel)
     # 구간과 화면이 서로를 알아야 해서 화면은 나중에 연결한다.
     segments = Segments(ROOT / "data/segments", lambda segment: page.broadcast(segment), channels=1)
     page = Web(
@@ -73,7 +77,7 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     try:
         asyncio.run(serve(int(os.environ.get("WEB_PORT", "8830")), args.demo))
-    except KeyboardInterrupt:
+    except asyncio.CancelledError:
         pass
 
 
