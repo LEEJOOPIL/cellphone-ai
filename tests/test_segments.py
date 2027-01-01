@@ -364,6 +364,59 @@ def test_wrong_text_can_be_converted_again_or_deleted(tmp_path, monkeypatch):
     scenario(tmp_path, steps)
 
 
+def test_failed_reconversion_keeps_the_old_text(tmp_path):
+    async def steps(rig):
+        segment = rig.segments.start()
+        rig.segments.feed(b"hello")
+        rig.segments.finish()
+        await until(segment, State.DONE)
+        rig.failures = 2
+        rig.segments.retry(segment.id)
+        await until(segment, State.DONE)
+        assert segment.text == "hello" and "다시 변환하지 못했습니다" in segment.error
+        await asyncio.sleep(module.KEEP_TIME * 2)
+        assert rig.files() == []
+
+    scenario(tmp_path, steps)
+
+
+def test_keep_timer_does_not_delete_a_recording_being_converted_again(tmp_path):
+    async def steps(rig):
+        segment = rig.segments.start()
+        rig.segments.feed(b"hello")
+        rig.segments.finish()
+        await until(segment, State.DONE)
+        rig.hold = asyncio.Event()
+        rig.segments.retry(segment.id)
+        await asyncio.sleep(module.KEEP_TIME * 2)
+        assert rig.files() == [segment.path]
+        rig.hold.set()
+        await until(segment, State.DONE)
+
+    scenario(tmp_path, steps)
+
+
+def test_restart_keeps_only_unconverted_recordings(tmp_path):
+    async def before(rig):
+        done = rig.segments.start()
+        rig.segments.feed(b"done")
+        rig.segments.finish()
+        await until(done, State.DONE)
+        rig.segments.start()
+        rig.segments.feed(b"cut off")
+
+    async def after(rig):
+        rig.segments.restore()
+        [segment] = rig.segments.all()
+        assert segment.state is State.FAILED and segment.can_retry and "멈췄" in segment.error
+        rig.segments.retry(segment.id)
+        await until(segment, State.DONE)
+        assert segment.text == "cut off"
+
+    scenario(tmp_path, before)
+    scenario(tmp_path, after)
+
+
 def test_requests_in_the_wrong_state_are_refused(tmp_path):
     async def steps(rig):
         rig.segments.finish()

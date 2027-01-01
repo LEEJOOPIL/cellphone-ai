@@ -1,10 +1,15 @@
 const $ = (id) => document.getElementById(id);
-const LABELS = { recording: "말하는 중", processing: "글로 바꾸는 중", failed: "실패", done: "" };
+const LABELS = { recording: "말하는 중", processing: "글로 바꾸는 중", failed: "실패" };
 const RECONNECT_DELAY = 1500;
+const REPLY_TIMEOUT = 3000;
+// 두 번 눌리거나 버튼의 뜻이 바뀌는 순간에 눌려 반대로 동작하지 않게 한다.
+const TAP_GUARD = 600;
 
 let socket = null;
 let state = { calling: false, segments: [] };
 let noticeTimer = 0;
+let replyTimer = 0;
+let guardedUntil = 0;
 
 const connected = () => socket?.readyState === WebSocket.OPEN;
 const recording = () => state.segments.find((segment) => segment.state === "recording");
@@ -13,12 +18,17 @@ function connect() {
   const scheme = location.protocol === "https:" ? "wss" : "ws";
   socket = new WebSocket(`${scheme}://${location.host}/ws`);
   socket.onmessage = ({ data }) => {
+    clearTimeout(replyTimer);
     const message = JSON.parse(data);
     if (message.type === "error") return notify(message.message);
+    const before = state;
     state = message;
+    if (Boolean(recording()) !== before.segments.some((segment) => segment.state === "recording")) guard();
+    announce(before);
     render();
   };
   socket.onclose = () => {
+    clearTimeout(replyTimer);
     render();
     setTimeout(connect, RECONNECT_DELAY);
   };
@@ -27,6 +37,22 @@ function connect() {
 function send(cmd, id) {
   if (!connected()) return notify("서버와 연결이 끊겼습니다.");
   socket.send(JSON.stringify({ cmd, id }));
+  clearTimeout(replyTimer);
+  replyTimer = setTimeout(() => notify("서버가 응답하지 않습니다. 연결을 확인하세요."), REPLY_TIMEOUT);
+}
+
+function guard() {
+  guardedUntil = performance.now() + TAP_GUARD;
+}
+
+// 화면을 보지 않아도 결과를 알 수 있게 화면 낭독기에 읽어 준다.
+function announce(before) {
+  for (const segment of state.segments) {
+    const old = before.segments.find(({ id }) => id === segment.id);
+    if (!old || old.state === segment.state) continue;
+    if (segment.state === "done") $("announce").textContent = segment.text;
+    if (segment.state === "failed") $("announce").textContent = `실패. ${segment.error}`;
+  }
 }
 
 function notify(text) {
@@ -51,12 +77,11 @@ function render() {
 
 function renderTime() {
   const live = recording();
-  if (!live) {
-    $("main").textContent = "말하기 시작";
-    return;
-  }
+  $("label").textContent = live ? "끝내기" : "말하기 시작";
+  $("time").textContent = "";
+  if (!live) return;
   const seconds = Math.max(0, Math.floor(Date.now() / 1000 - live.startedAt));
-  $("main").textContent = `끝내기 ${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+  $("time").textContent = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
 }
 
 // 바뀐 항목만 고쳐야 누르던 버튼의 포커스와 선택한 글이 유지된다.
@@ -80,7 +105,7 @@ function renderList() {
     }
     const text = segment.state === "failed" ? segment.error : segment.text;
     item.className = segment.state;
-    item.querySelector(".state").textContent = LABELS[segment.state];
+    item.querySelector(".state").textContent = segment.state === "done" ? segment.error : LABELS[segment.state];
     if (item.querySelector(".text").textContent !== text) item.querySelector(".text").textContent = text;
     const done = segment.state === "done";
     const show = { copy: done, share: done && Boolean(navigator.share), retry: segment.canRetry, cancel: segment.state !== "recording" };
@@ -89,7 +114,13 @@ function renderList() {
   if (added || atBottom) scroller.scrollTop = scroller.scrollHeight;
 }
 
-$("main").addEventListener("click", () => send(recording() ? "finish" : "start"));
+$("main").addEventListener("click", () => {
+  if (performance.now() < guardedUntil) return;
+  guard();
+  const live = recording();
+  if (live) send("finish", live.id);
+  else send("start");
+});
 $("cancel").addEventListener("click", () => {
   const live = recording();
   if (live) send("cancel", live.id);

@@ -9,13 +9,14 @@ from pathlib import Path
 
 from aiohttp import WSMsgType, web
 
-from server.segments import Segment, SegmentError, Segments
+from server.segments import Segment, SegmentError, Segments, State
 
 STATIC = Path(__file__).parent.parent / "web"
 # 화면에 보여 줄 최근 구간 수
 RECENT = 50
 # Tailscale Serve가 접속한 사람의 계정을 넣어 주는 헤더. 밖에서 보낸 같은 이름의 헤더는 지운다.
 USER_HEADER = "Tailscale-User-Login"
+PROXY_HEADERS = ("x-forwarded-", "forwarded", "tailscale-")
 
 SECURITY_HEADERS = {
     "Content-Security-Policy": "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
@@ -66,7 +67,10 @@ class Web:
         return response
 
     def _allowed(self, request: web.Request) -> bool:
-        if request.host in self._local_hosts:
+        # Tailscale Serve는 보낸 사람이 적은 Host를 그대로 넘기므로 Host만으로는 이 Mac에서 온 요청인지 알 수
+        # 없다. Serve가 반드시 붙이는 헤더가 없을 때만 로컬 요청으로 본다.
+        proxied = any(name.lower().startswith(PROXY_HEADERS) for name in request.headers)
+        if not proxied and request.host in self._local_hosts:
             return True
         # 모르는 주소를 막아야 다른 사이트가 자기 도메인을 이 서버로 연결해 접근하지 못한다.
         return bool(self._public_host and self._user) and (
@@ -101,8 +105,8 @@ class Web:
                     if not self._calling:
                         return "통화가 연결되지 않았습니다."
                     self._segments.start()
-                case {"cmd": "finish"}:
-                    self._segments.finish()
+                case {"cmd": "finish", "id": str(segment_id)}:
+                    self._segments.finish(segment_id)
                 case {"cmd": "cancel", "id": str(segment_id)}:
                     self._segments.cancel(segment_id)
                 case {"cmd": "retry", "id": str(segment_id)}:
@@ -118,6 +122,9 @@ class Web:
         return ""
 
     def _state(self) -> dict:
+        everything = self._segments.all()
+        # 오래된 실패도 보여야 녹음을 다시 변환하거나 지울 수 있다.
+        shown = [segment for segment in everything[:-RECENT] if segment.state is State.FAILED] + everything[-RECENT:]
         return {
             "type": "state",
             "calling": self._calling,
@@ -130,7 +137,7 @@ class Web:
                     "canRetry": segment.can_retry,
                     "startedAt": segment.started_at,
                 }
-                for segment in self._segments.all()[-RECENT:]
+                for segment in shown
             ],
         }
 

@@ -89,6 +89,15 @@ class Segments:
     def all(self) -> list[Segment]:
         return list(self._segments.values())
 
+    def restore(self) -> None:
+        """서버가 꺼질 때 글로 바꾸지 못한 녹음을 다시 시도할 수 있게 불러온다."""
+        for path in sorted(self._folder.glob("*.pcm"), key=lambda path: path.stat().st_mtime):
+            segment = Segment(
+                path.stem, path, State.FAILED, error="서버가 꺼져서 멈췄습니다.", started_at=path.stat().st_mtime
+            )
+            segment.complete.set()
+            self._segments[segment.id] = segment
+
     def start(self) -> Segment:
         """새 구간을 시작한다. Typeless가 쉬고 있으면 말하는 동안 바로 들려준다."""
         if self._current and self._current.state is State.RECORDING:
@@ -115,10 +124,16 @@ class Segments:
                 # -32768의 절댓값은 int16에 담기지 않는다.
                 self._current.peak = max(self._current.peak, int(samples.max()), -int(samples.min()))
 
-    def finish(self) -> None:
-        """말하기를 끝낸다. 통화가 끊겼을 때도 부르며, 말하는 중이 아니면 아무 일도 하지 않는다."""
+    def finish(self, segment_id: str | None = None) -> None:
+        """말하기를 끝낸다. id를 주면 그 구간을 말하는 중일 때만 끝낸다.
+
+        통화가 끊겼을 때는 id 없이 부르며, 말하는 중이 아니면 아무 일도 하지 않는다.
+        """
         segment = self._current
-        if segment is None or segment.state is not State.RECORDING:
+        recording = segment is not None and segment.state is State.RECORDING
+        if segment_id is not None and not (recording and segment.id == segment_id):
+            raise SegmentError("이미 끝난 구간입니다.")
+        if not recording:
             return
         self._closing = asyncio.get_running_loop().call_later(LATE_AUDIO_TIME, self._complete_current)
         self._set(segment, State.PROCESSING)
@@ -181,11 +196,19 @@ class Segments:
                 await segment.complete.wait()
             else:
                 segment.text = text
-                asyncio.get_running_loop().call_later(KEEP_TIME, self._expire, segment)
-                self._set(segment, State.DONE)
+                self._keep(segment)
                 return
+        if segment.text:
+            # 먼저 나온 글이 있으면 그대로 둔다.
+            segment.error = f"다시 변환하지 못했습니다. {failure}"
+            self._keep(segment)
+            return
         segment.error = failure
         self._set(segment, State.FAILED)
+
+    def _keep(self, segment: Segment) -> None:
+        asyncio.get_running_loop().call_later(KEEP_TIME, self._expire, segment)
+        self._set(segment, State.DONE)
 
     async def _play(self, segment: Segment) -> None:
         output = self._open_output(channels=self._channels)

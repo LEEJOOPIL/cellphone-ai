@@ -49,6 +49,7 @@ async def serve(port: int, demo: str | None) -> None:
         asyncio.get_running_loop().add_signal_handler(number, asyncio.current_task().cancel)
     # 구간과 화면이 서로를 알아야 해서 화면은 나중에 연결한다.
     segments = Segments(ROOT / "data/segments", lambda segment: page.broadcast(segment), channels=1)
+    segments.restore()
     page = Web(
         segments,
         {f"localhost:{port}", f"127.0.0.1:{port}"},

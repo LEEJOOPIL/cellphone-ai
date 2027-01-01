@@ -23,8 +23,9 @@
   </main>
   <footer>
     <p id="notice" role="alert" hidden></p>
+    <p id="announce" class="unseen" aria-live="polite"></p>
     <div class="controls">
-      <button id="main" type="button" disabled>말하기 시작</button>
+      <button id="main" type="button" disabled><span id="label">말하기 시작</span> <span id="time" aria-hidden="true"></span></button>
       <button id="cancel" type="button" hidden>취소</button>
     </div>
   </footer>

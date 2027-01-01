@@ -10,7 +10,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from server import segments as module
 from server.main import load_env
 from server.segments import Segments
-from server.web import USER_HEADER, Web
+from server.web import RECENT, USER_HEADER, Web
 
 PUBLIC = "mac.example.ts.test:8443"
 USER = "me@example.test"
@@ -79,7 +79,10 @@ def test_buttons_turn_a_call_into_text(tmp_path):
             live = await state_until(socket, lambda state: state["segments"])
             assert live["segments"][0]["state"] == "recording"
             segments.feed(SOUND)
-            await socket.send_json({"cmd": "finish"})
+            # 이미 끝난 구간을 끝내려던 늦은 명령이 지금 구간을 끝내면 안 된다.
+            await socket.send_json({"cmd": "finish", "id": "old"})
+            assert "이미 끝난" in (await socket.receive_json())["message"]
+            await socket.send_json({"cmd": "finish", "id": live["segments"][0]["id"]})
             for screen in (socket, other):
                 done = await state_until(screen, lambda s: s["segments"] and s["segments"][0]["state"] == "done")
                 assert done["segments"][0]["text"] == "<b>안녕</b>"
@@ -121,7 +124,7 @@ def test_reconnecting_shows_the_current_state(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "data", ["", "nope", "[]", "1", "null", '{"cmd":"x"}', '{"cmd":"cancel"}', '{"cmd":"retry","id":1}', '{"cmd":"retry","id":"x"}']
+    "data", ["", "nope", "[]", "1", "null", '{"cmd":"x"}', '{"cmd":"cancel"}', '{"cmd":"finish"}', '{"cmd":"retry","id":1}', '{"cmd":"retry","id":"x"}']
 )
 def test_bad_commands_are_answered_and_change_nothing(tmp_path, data):
     async def steps(client, page, segments):
@@ -129,7 +132,6 @@ def test_bad_commands_are_answered_and_change_nothing(tmp_path, data):
             await socket.receive_json()
             await socket.send_str(data)
             assert (await socket.receive_json())["type"] == "error"
-            await socket.send_json({"cmd": "finish"})
         assert segments.all() == []
 
     scenario(tmp_path, steps)
@@ -143,6 +145,12 @@ def test_bad_commands_are_answered_and_change_nothing(tmp_path, data):
         ({"Host": PUBLIC, USER_HEADER: "other@example.test"}, 403),
         ({"Host": "evil.example", USER_HEADER: USER}, 403),
         ({}, 200),
+        # Tailscale Serve는 보낸 사람이 적은 Host를 그대로 넘긴다. 로컬 주소를 적어도 계정을 확인해야 한다.
+        ({"X-Forwarded-Host": "127.0.0.1"}, 403),
+        ({"X-Forwarded-For": "100.64.0.9", USER_HEADER: "other@example.test"}, 403),
+        ({USER_HEADER: USER}, 403),
+        ({"Tailscale-Funnel-Request": "?1"}, 403),
+        ({"Host": PUBLIC, "X-Forwarded-Host": PUBLIC, USER_HEADER: USER}, 200),
     ],
 )
 def test_only_my_address_and_account_get_in(tmp_path, headers, status):
@@ -168,8 +176,12 @@ def test_other_sites_cannot_open_the_socket(tmp_path):
             with pytest.raises(WSServerHandshakeError) as refused:
                 await connect(client, Origin=origin)
             assert refused.value.status == 403
-        with pytest.raises(WSServerHandshakeError):
-            await connect(client, host=PUBLIC)
+        for refused_connection in (
+            connect(client, host=PUBLIC),
+            connect(client, **{"X-Forwarded-Host": "127.0.0.1", USER_HEADER: "other@example.test"}),
+        ):
+            with pytest.raises(WSServerHandshakeError):
+                await refused_connection
         async with connect(client, host=PUBLIC, **{USER_HEADER: USER}) as socket:
             assert (await socket.receive_json())["type"] == "state"
 
@@ -185,6 +197,23 @@ def test_pages_are_served_with_security_headers_only_from_the_web_folder(tmp_pat
             assert (await client.get(path)).status in (403, 404)
         manifest = await client.get("/manifest.webmanifest")
         assert json.loads(await manifest.text())["start_url"] == "/"
+
+    scenario(tmp_path, steps)
+
+
+def test_old_failures_stay_visible(tmp_path):
+    async def steps(client, page, segments):
+        folder = tmp_path / "segments"
+        folder.mkdir()
+        (folder / "old.pcm").write_bytes(SOUND)
+        segments.restore()
+        for _ in range(RECENT + 1):
+            segments.start()
+            segments.feed(SOUND)
+            segments.finish()
+        async with connect(client) as socket:
+            shown = [segment["id"] for segment in (await socket.receive_json())["segments"]]
+        assert shown[0] == "old" and len(shown) == RECENT + 1
 
     scenario(tmp_path, steps)
 
