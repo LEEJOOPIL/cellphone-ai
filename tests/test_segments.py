@@ -390,8 +390,28 @@ def test_keep_timer_does_not_delete_a_recording_being_converted_again(tmp_path):
         rig.segments.retry(segment.id)
         await asyncio.sleep(module.KEEP_TIME * 2)
         assert rig.files() == [segment.path]
+        # 첫 타이머가 지난 뒤 실패해도 새 타이머가 녹음을 지워야 한다.
+        rig.failures = 2
         rig.hold.set()
         await until(segment, State.DONE)
+        assert segment.text == "hello" and segment.error
+        assert rig.files() == [segment.path]
+        await asyncio.sleep(module.KEEP_TIME * 2)
+        assert rig.files() == []
+
+    scenario(tmp_path, steps)
+
+
+def test_restore_skips_files_it_cannot_convert(tmp_path):
+    async def steps(rig):
+        rig.folder.mkdir()
+        (rig.folder / "folder.pcm").mkdir()
+        (rig.folder / "broken.pcm").symlink_to(rig.folder / "missing")
+        (rig.folder / "empty.pcm").touch()
+        (rig.folder / "good.pcm").write_bytes(b"good")
+        rig.segments.restore()
+        assert [segment.id for segment in rig.segments.all()] == ["good"]
+        assert not (rig.folder / "empty.pcm").exists()
 
     scenario(tmp_path, steps)
 

@@ -4,9 +4,10 @@ import os
 
 import numpy as np
 import pytest
-from aiohttp import WSServerHandshakeError
-from aiohttp.test_utils import TestClient, TestServer
+from aiohttp import ClientConnectorError, ClientSession, WSServerHandshakeError
+from aiohttp.test_utils import TestClient, TestServer, unused_port
 
+from server import main
 from server import segments as module
 from server.main import load_env
 from server.segments import Segments
@@ -207,15 +208,46 @@ def test_old_failures_stay_visible(tmp_path):
         folder.mkdir()
         (folder / "old.pcm").write_bytes(SOUND)
         segments.restore()
+        # 소리가 없어 녹음이 남지 않은 구간은 최근 것만 보인다.
         for _ in range(RECENT + 1):
             segments.start()
-            segments.feed(SOUND)
             segments.finish()
         async with connect(client) as socket:
             shown = [segment["id"] for segment in (await socket.receive_json())["segments"]]
-        assert shown[0] == "old" and len(shown) == RECENT + 1
+            assert shown[0] == "old" and len(shown) == RECENT + 1
+            # 다시 변환하는 동안과 그 결과도 보여야 한다.
+            await socket.send_json({"cmd": "retry", "id": "old"})
+            for expected in ("processing", "done"):
+                await state_until(
+                    socket, lambda s: (s["segments"][0]["id"], s["segments"][0]["state"]) == ("old", expected)
+                )
 
     scenario(tmp_path, steps)
+
+
+def test_server_shows_recordings_left_by_the_last_run(tmp_path, monkeypatch):
+    folder = tmp_path / "data/segments"
+    folder.mkdir(parents=True)
+    (folder / "old.pcm").write_bytes(SOUND)
+    monkeypatch.setattr(main, "ROOT", tmp_path)
+    port = unused_port()
+
+    async def steps():
+        server = asyncio.create_task(main.serve(port, None))
+        try:
+            async with asyncio.timeout(5), ClientSession() as client:
+                while True:
+                    try:
+                        address = f"http://127.0.0.1:{port}"
+                        async with client.ws_connect(f"{address}/ws", headers={"Origin": address}) as socket:
+                            return await socket.receive_json()
+                    except ClientConnectorError:
+                        await asyncio.sleep(0.01)
+        finally:
+            server.cancel()
+            await asyncio.wait([server])
+
+    assert [segment["id"] for segment in asyncio.run(steps())["segments"]] == ["old"]
 
 
 def test_env_file_does_not_override_the_environment(tmp_path, monkeypatch):

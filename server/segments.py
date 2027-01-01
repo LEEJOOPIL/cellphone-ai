@@ -91,7 +91,11 @@ class Segments:
 
     def restore(self) -> None:
         """서버가 꺼질 때 글로 바꾸지 못한 녹음을 다시 시도할 수 있게 불러온다."""
-        for path in sorted(self._folder.glob("*.pcm"), key=lambda path: path.stat().st_mtime):
+        files = [path for path in self._folder.glob("*.pcm") if path.is_file()]
+        for path in sorted(files, key=lambda path: path.stat().st_mtime):
+            if path.stat().st_size == 0:
+                path.unlink()
+                continue
             segment = Segment(
                 path.stem, path, State.FAILED, error="서버가 꺼져서 멈췄습니다.", started_at=path.stat().st_mtime
             )

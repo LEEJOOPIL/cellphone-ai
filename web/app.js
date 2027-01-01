@@ -10,6 +10,7 @@ let state = { calling: false, segments: [] };
 let noticeTimer = 0;
 let replyTimer = 0;
 let guardedUntil = 0;
+let listGuardedUntil = 0;
 
 const connected = () => socket?.readyState === WebSocket.OPEN;
 const recording = () => state.segments.find((segment) => segment.state === "recording");
@@ -24,6 +25,7 @@ function connect() {
     const before = state;
     state = message;
     if (Boolean(recording()) !== before.segments.some((segment) => segment.state === "recording")) guard();
+    if (before.segments.some((old) => state.segments.find(({ id }) => id === old.id)?.state !== old.state)) guardList();
     announce(before);
     render();
   };
@@ -45,12 +47,17 @@ function guard() {
   guardedUntil = performance.now() + TAP_GUARD;
 }
 
+// 항목이 지워지거나 바뀌면 다른 버튼이 손가락 밑으로 옮겨 온다.
+function guardList() {
+  listGuardedUntil = performance.now() + TAP_GUARD;
+}
+
 // 화면을 보지 않아도 결과를 알 수 있게 화면 낭독기에 읽어 준다.
 function announce(before) {
   for (const segment of state.segments) {
     const old = before.segments.find(({ id }) => id === segment.id);
     if (!old || old.state === segment.state) continue;
-    if (segment.state === "done") $("announce").textContent = segment.text;
+    if (segment.state === "done") $("announce").textContent = segment.error || segment.text;
     if (segment.state === "failed") $("announce").textContent = `실패. ${segment.error}`;
   }
 }
@@ -128,7 +135,7 @@ $("cancel").addEventListener("click", () => {
 
 $("list").addEventListener("click", async ({ target }) => {
   const button = target.closest("button");
-  if (!button) return;
+  if (!button || performance.now() < listGuardedUntil) return;
   const { id } = button.closest("li").dataset;
   const text = state.segments.find((segment) => segment.id === id)?.text;
   switch (button.dataset.action) {
@@ -149,6 +156,7 @@ $("list").addEventListener("click", async ({ target }) => {
       }
       break;
     default:
+      guardList();
       send(button.dataset.action, id);
   }
 });

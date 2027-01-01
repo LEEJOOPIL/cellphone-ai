@@ -123,8 +123,9 @@ class Web:
 
     def _state(self) -> dict:
         everything = self._segments.all()
-        # 오래된 실패도 보여야 녹음을 다시 변환하거나 지울 수 있다.
-        shown = [segment for segment in everything[:-RECENT] if segment.state is State.FAILED] + everything[-RECENT:]
+        # 오래된 구간도 녹음이 남아 있으면 보여야 다시 변환하거나 지울 수 있다.
+        older = [s for s in everything[:-RECENT] if s.can_retry or s.state is State.PROCESSING]
+        shown = older + everything[-RECENT:]
         return {
             "type": "state",
             "calling": self._calling,
