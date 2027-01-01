@@ -101,8 +101,10 @@ class AudioOut:
                 stream.close()
                 raise AudioOutError("재생을 시작하는 동안 취소됐습니다.")
             stream.start()
-        except BaseException:
+        except BaseException as error:
             self.abort()
+            if isinstance(error, sd.PortAudioError):
+                raise AudioOutError(f"출력 장치를 열 수 없습니다: {error}") from error
             raise
 
     def write(self, pcm: bytes) -> None:

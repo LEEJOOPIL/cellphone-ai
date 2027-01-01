@@ -203,6 +203,15 @@ def test_abort_while_opening_closes_the_stream(fake_sd, monkeypatch):
     assert fake_sd.streams[-1].closed
 
 
+def test_device_that_cannot_be_opened_is_an_audio_error(fake_sd, monkeypatch):
+    def refuse(**options):
+        raise fake_sd.PortAudioError("장치 오류")
+
+    monkeypatch.setattr(fake_sd, "RawOutputStream", refuse)
+    with pytest.raises(AudioOutError, match="장치 오류"):
+        AudioOut().start()
+
+
 def test_close_does_not_block_the_callback(fake_sd):
     """실제 장치의 close()는 실행 중인 콜백을 기다리므로, 잠금을 쥔 채 닫으면 멈춘다."""
     out, stream = started(fake_sd)

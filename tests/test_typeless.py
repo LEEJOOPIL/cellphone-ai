@@ -141,6 +141,29 @@ def test_no_text_is_a_failure_and_never_closes_normally():
     assert commands == ["begin", "end"]
 
 
+def test_typing_during_dictation_does_not_replace_the_real_text(monkeypatch):
+    """누가 입력창에 글자를 쳐도, 늦게 오는 진짜 글을 끝까지 기다린다."""
+
+    def handler(command, send):
+        if command == "begin":
+            send("started")
+            send("text", text="ㅋ")
+        elif command == "end":
+            send("stopped")
+            delay = typeless.SETTLE_TIME * 2
+            asyncio.get_running_loop().call_later(delay, lambda: send("text", id=ids[0], text="ㅋ안녕"))
+
+    ids = []
+    original = typeless._Connection.begin
+
+    async def begin(self):
+        ids.append(self._id)
+        await original(self)
+
+    monkeypatch.setattr(typeless._Connection, "begin", begin)
+    assert run(handler)[0] == "ㅋ안녕"
+
+
 def test_text_of_another_segment_is_ignored():
     def handler(command, send):
         send({"begin": "started", "end": "stopped"}[command])

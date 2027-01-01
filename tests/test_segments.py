@@ -3,6 +3,7 @@ import asyncio
 import pytest
 
 from server import segments as module
+from server.audio_out import AudioOutError
 from server.segments import SegmentError, Segments, State
 from server.typeless import DictationError
 
@@ -197,6 +198,68 @@ def test_failure_while_talking_waits_for_the_whole_recording(tmp_path):
     scenario(tmp_path, steps)
 
 
+@pytest.mark.parametrize("error", [AudioOutError("장치 오류"), ZeroDivisionError("버그")])
+def test_broken_output_fails_only_that_segment(tmp_path, error):
+    async def steps(rig):
+        opened = 0
+        original = rig.open_output
+
+        def open_output(**options):
+            nonlocal opened
+            opened += 1
+            if opened <= module.ATTEMPTS:
+                raise error
+            return original(**options)
+
+        rig.segments._open_output = open_output
+        broken = rig.segments.start()
+        rig.segments.feed(b"broken")
+        rig.segments.finish()
+        following = rig.segments.start()
+        rig.segments.feed(b"next")
+        rig.segments.finish()
+        await until(following, State.DONE)
+        assert broken.state is State.FAILED and broken.error
+        assert following.text == "next"
+        rig.segments.retry(broken.id)
+        await until(broken, State.DONE)
+        assert broken.text == "broken"
+
+    scenario(tmp_path, steps)
+
+
+def test_broken_listener_does_not_stop_the_queue(tmp_path):
+    async def steps(rig):
+        def broken(segment):
+            if segment.state is State.DONE:
+                raise ZeroDivisionError
+
+        rig.segments._on_change = broken
+        for text in (b"one", b"two"):
+            segment = rig.segments.start()
+            rig.segments.feed(text)
+            rig.segments.finish()
+        await until(segment, State.DONE)
+        assert segment.text == "two"
+
+    scenario(tmp_path, steps)
+
+
+def test_old_delayed_close_does_not_cut_a_new_segment(tmp_path):
+    async def steps(rig):
+        rig.segments.start()
+        rig.segments.finish()
+        segment = rig.segments.start()
+        rig.segments.feed(b"a")
+        await asyncio.sleep(module.LATE_AUDIO_TIME * 2)
+        rig.segments.feed(b"b")
+        rig.segments.finish()
+        await until(segment, State.DONE)
+        assert segment.text == "ab"
+
+    scenario(tmp_path, steps)
+
+
 def test_cancel_while_talking_stops_and_deletes(tmp_path):
     async def steps(rig):
         segment = rig.segments.start()
@@ -206,6 +269,7 @@ def test_cancel_while_talking_stops_and_deletes(tmp_path):
         rig.segments.cancel(segment.id)
         rig.segments.feed(b"more")
         assert rig.files() == []
+        assert segment.complete.is_set() and rig.segments._file is None
         following = rig.segments.start()
         rig.segments.feed(b"ok")
         rig.segments.finish()

@@ -48,6 +48,8 @@ class _Connection:
         reply = await self._command("end", "stopped")
         if reply["event"] == "error":
             raise DictationError(reply["message"])
+        # 받아쓰는 동안 누가 친 글자를 결과로 여기지 않도록, 멈춘 뒤에 바뀐 글만 받는다.
+        self._text = ""
         try:
             while True:
                 await self._next(SETTLE_TIME if self._text else TEXT_TIMEOUT)

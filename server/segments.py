@@ -1,6 +1,7 @@
 """버튼으로 나눈 통화 구간을 파일에 저장하고, 시작한 순서대로 글로 바꾼다."""
 
 import asyncio
+import logging
 import os
 import uuid
 from collections.abc import Awaitable, Callable
@@ -18,6 +19,8 @@ LATE_AUDIO_TIME = 0.5
 LEAD_SILENCE = 0.5
 POLL_INTERVAL = 0.02
 ATTEMPTS = 2
+
+log = logging.getLogger(__name__)
 
 
 class State(StrEnum):
@@ -137,15 +140,19 @@ class Segments:
             finally:
                 task.cancel()
                 self._working = None
-            if not task.cancelled():
-                task.result()
+            if not task.cancelled() and (error := task.exception()):
+                log.error("구간 상태를 알리지 못했습니다.", exc_info=error)
 
     async def _process(self, segment: Segment) -> None:
         for _ in range(ATTEMPTS):
             try:
                 text = await self._dictate(lambda: self._play(segment))
-            except (typeless.DictationError, AudioOutError, OSError) as error:
+            except Exception as error:
+                # 무엇이 잘못됐든 이 구간만 실패로 두고 다음 구간을 계속 처리한다.
                 failure = str(error)
+                if not isinstance(error, (typeless.DictationError, AudioOutError)):
+                    log.exception("받아쓰기 중 예상하지 못한 오류")
+                    failure = "예상하지 못한 오류가 났습니다."
                 # 말하는 도중에 실패했으면 끝까지 녹음한 뒤 처음부터 다시 들려준다.
                 await segment.complete.wait()
             else:
@@ -173,7 +180,8 @@ class Segments:
                         await asyncio.sleep(POLL_INTERVAL)
             await asyncio.to_thread(output.finish)
         finally:
-            output.abort()
+            # 장치가 죽었으면 2초까지 걸리므로 이벤트 루프 밖에서 닫는다.
+            await asyncio.to_thread(output.abort)
 
     def _close_current(self) -> None:
         if self._closing:
